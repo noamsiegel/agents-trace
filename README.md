@@ -103,9 +103,9 @@ gh auth refresh -h github.com -s gist,repo
 ## Usage
 
 ```bash
-agents-trace collect [--pr N] [--source auto|claude|codex|omp]
+agents-trace collect [--pr N] [--base REF] [--source auto|claude|codex|omp]
 agents-trace sessions-since <ref> [--source auto|claude|codex|omp]
-agents-trace gist-create [--pr N] [--source auto|claude|codex|omp]
+agents-trace gist-create [--pr N] [--base REF] [--source auto|claude|codex|omp]
 agents-trace pr-attach [--pr N] [--source auto|claude|codex|omp]
 agents-trace handoff [--session ID] [--source auto|claude|codex|omp]
 agents-trace scrub-rules
@@ -121,6 +121,12 @@ Transcript age, start time, and cwd are checked before reading whole files.
 PR commands use the PR's base and head commits, independently of the checkout's
 current branch. `--scope file` requires file overlap without falling back to time
 overlap, which is appropriate for unattended attachment.
+
+Repositories that push straight to `main` have no PR to read. When the current
+branch has no PR, `collect --base REF` and `gist-create --base REF` trace the
+commits in `REF..HEAD` instead; `gist-create` then prints the gist URL without
+attaching it anywhere. Public-repository refusal and the gitleaks gate still
+apply. `pr-attach` and an explicit `--pr` never fall back.
 
 Sessions are read row by row, without a total file-size or row-count cutoff.
 Input buffering is bounded to one 8 MiB JSONL record. A larger individual record

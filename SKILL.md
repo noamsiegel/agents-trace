@@ -36,15 +36,15 @@ agents-trace pr-attach       ← appends to PR description
 
 | Subcommand | What it does |
 |---|---|
-| `collect [--pr N]` | print cleaned markdown to stdout (no gist, no PR edit) |
+| `collect [--pr N] [--base REF]` | print cleaned markdown to stdout (no gist, no PR edit) |
 | `sessions-since <ref>` | list sessions whose timestamps overlap commits since `<ref>` |
-| `gist-create [--secret]` | collect + create a secret gist; print URL |
+| `gist-create [--base REF]` | collect + create a secret gist; print URL |
 | `pr-attach [--pr N]` | gist-create + edit the named PR description (idempotent) |
 | `scrub-rules` | show active scrubbing rules |
 
 Common flags:
 - `--pr <num>` — target PR (default: current branch's open PR via `gh`)
-- `--base <ref>` — base ref for session-scoping (default: PR base branch)
+- `--base <ref>` - base ref for session-scoping (default: PR base branch). With no PR for the current branch (direct-to-main repos), `collect` and `gist-create` trace `<ref>..HEAD` and do not attach.
 - `--source <claude|codex|omp|auto>` — session source. `auto` (default) tries claude, then codex, then omp.
 - `--include-code` — include code blocks (default: omit)
 - `--dry-run` — print what would happen; create no gist
