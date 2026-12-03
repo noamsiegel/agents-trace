@@ -32,19 +32,25 @@ export class GhClient {
     }
 
     const data = JSON.parse(meta.stdout) as { number: number; baseRefName: string; baseRefOid: string; headRefOid: string; headRepository?: { nameWithOwner?: string } };
-    const repo = data.headRepository?.nameWithOwner ?? '';
-    const visMeta = await this.runner.run('gh', ['repo', 'view', repo, '--json', 'visibility,nameWithOwner'], { cwd: repoRoot });
-    const visData = visMeta.status === 0 ? (JSON.parse(visMeta.stdout) as { visibility?: RepoVisibility; nameWithOwner?: string }) : null;
-
+    const repo = await this.readRepoVisibility(repoRoot, data.headRepository?.nameWithOwner ?? '');
     return {
       number: data.number,
       baseRef: data.baseRefName,
       baseRefOid: data.baseRefOid,
       headRefOid: data.headRefOid,
-      visibility: visData?.visibility ?? 'UNKNOWN',
-      nameWithOwner: visData?.nameWithOwner ?? repo,
+      ...repo,
     };
   }
+
+  /** Visibility of `repo`, or of the repository `gh` resolves from `repoRoot` when `repo` is empty.
+   *  A failed lookup reports `UNKNOWN`, which the posting plan refuses without `--public-ok`. */
+  async readRepoVisibility(repoRoot: string, repo = ''): Promise<{ visibility: RepoVisibility; nameWithOwner: string }> {
+    const args = repo ? ['repo', 'view', repo, '--json', 'visibility,nameWithOwner'] : ['repo', 'view', '--json', 'visibility,nameWithOwner'];
+    const meta = await this.runner.run('gh', args, { cwd: repoRoot });
+    const data = meta.status === 0 ? (JSON.parse(meta.stdout) as { visibility?: RepoVisibility; nameWithOwner?: string }) : null;
+    return { visibility: data?.visibility ?? 'UNKNOWN', nameWithOwner: data?.nameWithOwner ?? repo };
+  }
+
   async readPrBody(prNumber: number): Promise<string | null> {
     const view = await this.runner.run('gh', ['pr', 'view', String(prNumber), '--json', 'body']);
     if (view.status !== 0) return null;
