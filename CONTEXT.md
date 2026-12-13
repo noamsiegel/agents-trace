@@ -32,9 +32,12 @@ These do not change without a major version bump.
    only when recorded `cwd` is inside the repo or one of its worktrees. Default
    PR selection tries commit-time and file overlap together, then falls back to
    time overlap with a warning. Explicit `--scope file` never falls back. PR
-   ranges use GitHub's base and head object IDs. See
+   ranges use GitHub's base and head object IDs. Without a PR, `collect` and
+   `gist-create` with `--base` scope by `<base>..HEAD` resolved to object IDs;
+   `pr-attach` and an explicit `--pr` never fall back. See
    `src/core/session.ts` (`encodeCwd`, `loadRepoSessions`,
-   `inspectCodexSession`, `selectSessionsForRange`) and `src/core/scope.ts`.
+   `inspectCodexSession`, `selectSessionsForRange`), `src/core/scope.ts`, and
+   `resolveTarget` in `cli.ts`.
 6. **PR marker writes are idempotent**: re-attach must update the existing
    `🤖 agents-trace:` gist/line instead of appending duplicates. See
    `src/adapters/gh-client.ts` (`MARKER_PATTERN`, `findAttachedAgentsTraceGist`,

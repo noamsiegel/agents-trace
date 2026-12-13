@@ -5,10 +5,11 @@
  *
  * Subcommands:
  *   collect [--pr N] [--base REF] [--source auto|claude|codex|omp]
- *       Print cleaned markdown for sessions overlapping the PR's commits.
+ *       Print cleaned markdown for sessions overlapping the PR's commits, or
+ *       REF..HEAD when --base is given and the current branch has no PR.
  *   sessions-since <ref>
  *       List sessions whose timestamps overlap commits since <ref>.
- *   gist-create [--pr N] [--public]
+ *   gist-create [--pr N] [--base REF] [--public]
  *       collect + create a secret (default) gist; print URL.
  *   pr-attach [--pr N]
  *       gist-create + append/update "agents-trace: <url>" in PR description.
@@ -17,7 +18,7 @@
  *
  * Common flags:
  *   --pr <num|url>      target PR (default: current branch's open PR via gh)
- *   --base <ref>        base ref for scoping (default: PR base branch)
+ *   --base <ref>        base ref for scoping (default: PR base branch; with no PR, REF..HEAD)
  *   --grace-min N       minutes of overlap grace (default: 30)
  *   --include-code      include code blocks in output (default: omit)
  *   --dry-run           print what would happen, create no gist
@@ -146,9 +147,9 @@ subcommands:
   collect [--pr N] [--base REF] [--source auto|claude|codex|omp]
                           Print cleaned markdown.
   sessions-since <ref>    List overlapping sessions for commits since <ref>.
-  gist-create [--pr N] [--public] [--no-attach]
+  gist-create [--pr N] [--base REF] [--public] [--no-attach]
                           Create gist (secret by default); print URL.
-  pr-attach [--pr N]      gist-create + edit PR description.
+  pr-attach [--pr N]      gist-create + edit PR description (requires a PR).
   scrub-rules             Show active scrubbing rules.
   handoff [--session ID] [--last-prompts N]
                           Compact brief of the latest (or named) session for
@@ -156,7 +157,9 @@ subcommands:
 
 flags:
   --pr <num>          Target PR (default: detect from current branch via gh).
-  --base <ref>        Base ref for scoping (default: PR base branch).
+  --base <ref>        Base ref for scoping (default: PR base branch). When the
+                      current branch has no PR, collect and gist-create trace
+                      <ref>..HEAD instead (direct-to-main repositories).
   --grace-min N       Time-overlap grace in minutes (default: 30).
   --scope <mode>      Session-scoping: time | file | both (default: both).
                       'both' = intersection of time AND file overlap (most precise).
@@ -215,13 +218,39 @@ function loadAllRootSessions(roots: string[], source: SessionSource, window: Ses
   return loadSessionsForRoots(roots, source, undefined, window);
 }
 
-async function detectPr(args: Args, repoRoot: string, client = new GhClient()): Promise<PrContext> {
+interface Revs {
+  log: string;
+  diff: string;
+  label: string;
+}
+
+/** What a trace covers: a PR's commits, or `<base>..HEAD` when the branch has no PR. */
+interface Target {
+  pr: PrContext | null;
+  baseRef: string;
+  revs: Revs;
+  subject: string;
+}
+
+/**
+ * Direct-to-main repositories push without a PR, so `gh pr view` finds nothing. With `--base` and
+ * no `--pr`, a failed lookup scopes by the local `<base>..HEAD` commits instead, when `allowNoPr`.
+ * An explicit `--pr` never falls back: the caller named a PR, and other commits would answer a
+ * different question.
+ */
+async function resolveTarget(args: Args, repoRoot: string, client: GhClient, allowNoPr: boolean): Promise<Target> {
+  let pr: PrContext;
   try {
-    const pr = await client.readPrContext(repoRoot, args.pr);
-    return { ...pr, baseRef: args.base ?? pr.baseRef };
+    pr = await client.readPrContext(repoRoot, args.pr);
   } catch (err) {
-    die(err instanceof Error ? err.message : String(err));
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!allowNoPr || args.pr) die(msg);
+    if (!args.base) die(`${msg}\n  (or pass --base <ref> to trace <ref>..HEAD without a PR)`);
+    const revs = baseRange(args.base, repoRoot);
+    process.stderr.write(`agents-trace: no PR for current branch; scoping by ${revs.label}\n`);
+    return { pr: null, baseRef: args.base, revs, subject: `commits ${revs.label}` };
   }
+  return { pr, baseRef: args.base ?? pr.baseRef, revs: prRange(pr, repoRoot), subject: `PR #${pr.number}` };
 }
 
 function getCommitTimestampsForRange(range: string, repoRoot: string): { min: number; max: number; count: number } {
@@ -251,7 +280,7 @@ function getDiffFilesForRange(range: string, repoRoot: string): Set<string> {
  *
  * `diff` is three-dot so the file scope is what the PR changes, not what the base gained since.
  */
-function prRange(pr: PrContext, repoRoot: string): { log: string; diff: string; label: string } {
+function prRange(pr: PrContext, repoRoot: string): Revs {
   const have = (oid: string) => git(['cat-file', '-e', `${oid}^{commit}`], repoRoot).status === 0;
   if (!have(pr.baseRefOid) || !have(pr.headRefOid)) {
     const f = git(['fetch', '--quiet', '--no-tags', 'origin', pr.baseRef, `refs/pull/${pr.number}/head`], repoRoot);
@@ -261,6 +290,23 @@ function prRange(pr: PrContext, repoRoot: string): { log: string; diff: string; 
     log: `${pr.baseRefOid}..${pr.headRefOid}`,
     diff: `${pr.baseRefOid}...${pr.headRefOid}`,
     label: `${pr.baseRef}@${pr.baseRefOid.slice(0, 7)}..${pr.headRefOid.slice(0, 7)}`,
+  };
+}
+
+/** `<base>..HEAD` pinned to object ids, so a commit landing mid-run cannot move the range. */
+function baseRange(base: string, repoRoot: string): Revs {
+  if (base.startsWith('-')) die(`--base must name a commit (got: ${base})`, 2);
+  const oid = (rev: string) => {
+    const r = git(['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], repoRoot);
+    if (r.status !== 0) die(`${rev} does not name a commit`, 2);
+    return r.stdout.trim();
+  };
+  const baseOid = oid(base);
+  const headOid = oid('HEAD');
+  return {
+    log: `${baseOid}..${headOid}`,
+    diff: `${baseOid}...${headOid}`,
+    label: `${base}@${baseOid.slice(0, 7)}..${headOid.slice(0, 7)}`,
   };
 }
 
@@ -301,16 +347,18 @@ function sessionWindow(range: CommitRange, graceMin: number): SessionWindow {
   return { notBefore: range.min - margin, notAfter: range.max + margin };
 }
 
-async function cmdCollect(args: Args, scrubbers: ScrubRule[] = loadScrubbers()) {
-  const repoRoot = detectRepoRoot(args.root);
-  const pr = await detectPr(args, repoRoot);
-  const revs = prRange(pr, repoRoot);
-  const range = getCommitTimestampsForRange(revs.log, repoRoot);
+function sessionsForTarget(args: Args, repoRoot: string, target: Target): SessionMeta[] {
+  const range = getCommitTimestampsForRange(target.revs.log, repoRoot);
   const roots = resolveAllRoots(repoRoot);
   const all = loadAllRootSessions(roots, args.source, sessionWindow(range, args.graceMin));
-  const diffFiles = args.scope !== 'time' ? getDiffFilesForRange(revs.diff, repoRoot) : new Set<string>();
-  const overlapping = selectWithScopeFallback(all, pr.baseRef, roots, range, diffFiles, args.graceMin, args.scope);
-  const md = collectMarkdown(repoRoot, pr.number, pr.baseRef, overlapping, {
+  const diffFiles = args.scope !== 'time' ? getDiffFilesForRange(target.revs.diff, repoRoot) : new Set<string>();
+  return selectWithScopeFallback(all, target.baseRef, roots, range, diffFiles, args.graceMin, args.scope);
+}
+
+async function cmdCollect(args: Args, scrubbers: ScrubRule[] = loadScrubbers()) {
+  const repoRoot = detectRepoRoot(args.root);
+  const target = await resolveTarget(args, repoRoot, new GhClient(), true);
+  const md = collectMarkdown(repoRoot, target.subject, target.baseRef, sessionsForTarget(args, repoRoot, target), {
     includeCode: args.includeCode,
     scrubbers,
   });
@@ -343,29 +391,30 @@ export async function cmdGistCreate(
     planner?: typeof buildPostingPlan;
     scrubbers?: ScrubRule[];
   } = {},
+  requirePr = false,
 ) {
   const repoRoot = detectRepoRoot(args.root);
   const client = deps.ghClient ?? new GhClient();
-  const pr = await detectPr(args, repoRoot, client);
-  const revs = prRange(pr, repoRoot);
-  const range = getCommitTimestampsForRange(revs.log, repoRoot);
-  const diffFiles = args.scope !== 'time' ? getDiffFilesForRange(revs.diff, repoRoot) : new Set<string>();
-  const roots = resolveAllRoots(repoRoot);
-  const overlapping = selectWithScopeFallback(loadAllRootSessions(roots, args.source, sessionWindow(range, args.graceMin)), pr.baseRef, roots, range, diffFiles, args.graceMin, args.scope);
+  const target = await resolveTarget(args, repoRoot, client, !requirePr);
+  const { pr } = target;
+  const overlapping = sessionsForTarget(args, repoRoot, target);
   if (overlapping.length === 0) {
-    die(`no sessions overlap commits in ${revs.label} (PR #${pr.number})`);
+    die(`no sessions overlap commits in ${target.revs.label}${pr ? ` (PR #${pr.number})` : ''}`);
   }
 
-  const md = collectMarkdown(repoRoot, pr.number, pr.baseRef, overlapping, {
+  const md = collectMarkdown(repoRoot, target.subject, target.baseRef, overlapping, {
     includeCode: args.includeCode,
     scrubbers: deps.scrubbers ?? loadScrubbers(),
   });
   const gitleaksFindings = await (deps.gitleaksRunner ?? new GitleaksRunner()).run(md);
+  // Without a PR there is nothing to attach to: create the gist and print its URL, as --no-attach does.
+  const attach = pr !== null && !args.noAttach;
+  const repo = pr ?? (await client.readRepoVisibility(repoRoot));
   const plan = (deps.planner ?? buildPostingPlan)({
-    visibility: normalizeRepoVisibility(pr.visibility),
-    flags: { publicOk: args.publicOk, noAttach: args.noAttach, dryRun: args.dryRun, force: args.force },
+    visibility: normalizeRepoVisibility(repo.visibility),
+    flags: { publicOk: args.publicOk, noAttach: !attach, dryRun: args.dryRun, force: args.force },
     gitleaksFindings,
-    action: args.noAttach ? 'create' : 'reattach',
+    action: attach ? 'reattach' : 'create',
   });
 
   if (!plan.allow) {
@@ -375,19 +424,23 @@ export async function cmdGistCreate(
   if (args.dryRun) {
     process.stdout.write(md);
     console.error(
-      `(dry-run; would create ${args.public_ ? 'public' : 'secret'} gist with ${md.length} bytes for ${pr.nameWithOwner} #${pr.number} [${pr.visibility}])`,
+      `(dry-run; would create ${args.public_ ? 'public' : 'secret'} gist with ${md.length} bytes for ${repo.nameWithOwner} ${target.subject} [${repo.visibility}])`,
     );
     return;
   }
 
   let existingGistId: string | null = null;
-  const body = await client.readPrBody(pr.number);
+  const body = pr ? await client.readPrBody(pr.number) : null;
   if (body !== null) {
     existingGistId = await client.findAttachedAgentsTraceGist(body);
   }
 
-  const gist = await client.upsertAgentsTraceGist(existingGistId, md, `agents-trace for PR #${pr.number}`, args.public_);
+  const gist = await client.upsertAgentsTraceGist(existingGistId, md, `agents-trace for ${target.subject}`, args.public_);
   console.log(gist.url);
+  if (!pr) {
+    console.error('no PR for current branch; gist not attached');
+    return;
+  }
   if (args.noAttach) return;
   try {
     await client.writeAgentsTraceLink(pr.number, gist.url);
@@ -399,7 +452,7 @@ export async function cmdGistCreate(
 
 
 async function cmdPrAttach(args: Args, scrubbers: ScrubRule[] = loadScrubbers()) {
-  await cmdGistCreate(args, { scrubbers });
+  await cmdGistCreate(args, { scrubbers }, true);
 }
 
 function cmdHandoff(args: Args, scrubbers: ScrubRule[] = loadScrubbers()) {

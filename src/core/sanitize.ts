@@ -29,9 +29,10 @@ interface CollectOptions {
   scrubbers: Scrubber[];
 }
 
-export function collectMarkdown(repoRoot: string, prNum: number, baseRef: string, sessions: SessionMeta[], opts: CollectOptions): string {
+/** `subject` names what the trace covers, e.g. `PR #12` or `commits main@abc1234..def5678`. */
+export function collectMarkdown(repoRoot: string, subject: string, baseRef: string, sessions: SessionMeta[], opts: CollectOptions): string {
   const lines: string[] = [];
-  lines.push(`# agents-trace for PR #${prNum}`);
+  lines.push(`# agents-trace for ${subject}`);
   lines.push('');
   lines.push(`Captured: ${new Date().toISOString()}`);
   lines.push(`Repo: ${sanitize(repoRoot, 'audit-block', { scrubbers: opts.scrubbers, includeCode: true })}`);

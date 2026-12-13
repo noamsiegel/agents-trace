@@ -42,7 +42,7 @@ test('large sessions retain the last prompt and file reference beyond 50,000 row
   const meta = inspectCodexSession(file, repo);
   expect(meta?.promptCount).toBe(1);
   expect(meta?.filesTouched).toEqual(new Set([join(repo, 'a.txt')]));
-  const md = collectMarkdown(repo, 1, 'main', [meta!], { includeCode: false, scrubbers: [] });
+  const md = collectMarkdown(repo, 'PR #1', 'main', [meta!], { includeCode: false, scrubbers: [] });
   expect(md).toContain('last prompt survives');
   const cli = new URL('../cli.ts', import.meta.url).pathname;
   const env = { ...process.env, HOME: dir };

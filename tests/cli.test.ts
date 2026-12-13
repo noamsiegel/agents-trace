@@ -9,7 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { encodeCwd, extractFilePaths, readHeader, loadRepoSessions, loadSessionsForRoots, selectSessionsForRange, type SessionMeta } from '../src/core/session.ts';
@@ -159,6 +159,83 @@ describe('collect end-to-end with synthetic session', () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain('No overlapping sessions');
     expect(r.stderr).not.toContain('falling back');
+  });
+
+  // Direct-to-main repositories push without a PR. A fake `gh` reports no PR for the branch, so
+  // `--base` must scope by local commits, and every call is logged to prove what was (not) mutated.
+  function runNoPr(visibility: string, ...args: string[]): Result & { gh: string } {
+    const bin = join(fakeHome, 'bin');
+    const log = join(fakeHome, 'gh.log');
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh
+echo "$*" >> "${log}"
+case "$1 $2" in
+  "pr view") echo 'no pull requests found for branch "feature"' >&2; exit 1;;
+  "repo view") echo '{"visibility":"${visibility}","nameWithOwner":"owner/repo"}';;
+  "gist create") echo "https://gist.github.com/owner/abc123";;
+  *) echo "unexpected gh $*" >&2; exit 1;;
+esac
+`);
+    writeFileSync(join(bin, 'gitleaks'), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(bin, 'gh'), 0o755);
+    chmodSync(join(bin, 'gitleaks'), 0o755);
+    const r = spawnSync('bun', [CLI, ...args, '--root', repo, '--scope', 'time'], {
+      encoding: 'utf8',
+      env: { ...process.env, HOME: fakeHome, PATH: `${bin}:${process.env.PATH}` },
+    });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, gh: existsSync(log) ? readFileSync(log, 'utf8') : '' };
+  }
+
+  test('collect --base without a PR traces <base>..HEAD', () => {
+    const r = runNoPr('PRIVATE', 'collect', '--base', 'main');
+    expect(r.status).toBe(0);
+    expect(r.stderr).toContain('no PR for current branch; scoping by main@');
+    expect(r.stdout).toMatch(/^# agents-trace for commits main@[0-9a-f]{7}\.\.[0-9a-f]{7}$/m);
+    expect(r.stdout).toContain('refactor the auth flow');
+  });
+
+  test('collect without a PR or --base still fails and names --base', () => {
+    const r = runNoPr('PRIVATE', 'collect');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no PR for current branch');
+    expect(r.stderr).toContain('--base <ref>');
+  });
+
+  test('an explicit --pr never falls back to --base', () => {
+    const r = runNoPr('PRIVATE', 'collect', '--pr', '7', '--base', 'main');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('gh pr view 7 failed');
+    expect(r.stdout).toBe('');
+  });
+
+  test('--base that names no commit is refused', () => {
+    const r = runNoPr('PRIVATE', 'collect', '--base', 'no-such-ref');
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain('no-such-ref does not name a commit');
+  });
+
+  test('gist-create --base without a PR creates an unattached gist', () => {
+    const r = runNoPr('PRIVATE', 'gist-create', '--base', 'main');
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim()).toBe('https://gist.github.com/owner/abc123');
+    expect(r.stderr).toContain('gist not attached');
+    expect(r.gh).toContain('repo view --json visibility,nameWithOwner');
+    expect(r.gh).toContain('gist create --filename agents-trace.md');
+    expect(r.gh).not.toContain('pr edit');
+  });
+
+  test('gist-create --base without a PR still refuses a public repository', () => {
+    const r = runNoPr('PUBLIC', 'gist-create', '--base', 'main');
+    expect(r.status).toBe(3);
+    expect(r.stderr).toContain('public repository requires --public-ok');
+    expect(r.gh).not.toContain('gist create');
+  });
+
+  test('pr-attach requires a PR even with --base', () => {
+    const r = runNoPr('PRIVATE', 'pr-attach', '--base', 'main');
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain('no PR for current branch');
+    expect(r.gh).not.toContain('gist create');
   });
 });
 
@@ -544,7 +621,7 @@ describe('Plan-response capture', () => {
       promptCount: 2,
       filesTouched: new Set(),
     };
-    const md = collectMarkdown(repo, 99, 'main', [session], { includeCode: false, scrubbers: [] });
+    const md = collectMarkdown(repo, 'PR #99', 'main', [session], { includeCode: false, scrubbers: [] });
     expect(md).toContain('### Plans');
     expect(md).toContain('Step A');
     expect(md).toContain('Step B');
@@ -578,7 +655,7 @@ describe('Plan-response capture', () => {
       promptCount: 2,
       filesTouched: new Set(),
     };
-    const md = collectMarkdown(repo, 100, 'main', [session], { includeCode: false, scrubbers: [] });
+    const md = collectMarkdown(repo, 'PR #100', 'main', [session], { includeCode: false, scrubbers: [] });
     expect(md).toContain('### Plans');
     expect(md).toContain('Plan body: do X then Y');
     expect(md).toContain('normal prompt one');
@@ -604,7 +681,7 @@ describe('Plan-response capture', () => {
       promptCount: 1,
       filesTouched: new Set(),
     };
-    const md = collectMarkdown(fakeHome, 101, 'main', [session], { includeCode: false, scrubbers: [] });
+    const md = collectMarkdown(fakeHome, 'PR #101', 'main', [session], { includeCode: false, scrubbers: [] });
     expect(md).not.toContain('### Plans');
     expect(md).toContain('### Prompts');
     rmSync(fakeHome, { recursive: true, force: true });

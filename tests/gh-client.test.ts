@@ -33,6 +33,15 @@ describe('GhClient', () => {
     expect(runner.calls[1]).toMatchObject({ cmd: 'gh', args: ['repo', 'view', 'owner/repo', '--json', 'visibility,nameWithOwner'], cwd: '/repo' });
   });
 
+  test('readRepoVisibility without a PR asks gh for the checkout repo and fails closed', async () => {
+    const runner = new FakeRunner([ok(JSON.stringify({ visibility: 'PRIVATE', nameWithOwner: 'owner/repo' })), fail('no git remotes found')]);
+    const client = new GhClient(runner);
+
+    await expect(client.readRepoVisibility('/repo')).resolves.toEqual({ visibility: 'PRIVATE', nameWithOwner: 'owner/repo' });
+    expect(runner.calls[0]).toMatchObject({ cmd: 'gh', args: ['repo', 'view', '--json', 'visibility,nameWithOwner'], cwd: '/repo' });
+    await expect(client.readRepoVisibility('/repo')).resolves.toEqual({ visibility: 'UNKNOWN', nameWithOwner: '' });
+  });
+
   test('readPrContext passes public visibility through to posting-plan refusal', async () => {
     const runner = new FakeRunner([
       ok(JSON.stringify({ number: 7, baseRefName: 'main', headRepository: { nameWithOwner: 'owner/public-repo' } })),
